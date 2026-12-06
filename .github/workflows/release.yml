@@ -22,6 +22,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version   # CI and releases run the same Bun
       - run: bun install --frozen-lockfile
       - run: bun run typecheck && bun test
       - name: Version matches package.json
@@ -38,19 +40,30 @@ jobs:
           ./dist/keyparity-linux-x64 --version
       - name: Checksums
         working-directory: dist
-        run: sha256sum * > SHA256SUMS
+        run: sha256sum -- * > SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
         with:
           subject-path: dist/*
+      # The bundle on the release lets anyone verify offline, and it's what Scorecard's
+      # Signed-Releases check looks for.
+      - name: Attach the attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" dist/attestation.sigstore.json
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         # Keeps the running draft's notes if there is one. Only a draft is ever replaced.
         run: |
-          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
-            echo "v$VERSION is already published, so it's left alone"; exit 1
+          # Fails closed: only "not found" or a draft lets the run go on.
+          notes=""
+          if out=$(gh release view "v$VERSION" --json isDraft,body 2>&1); then
+            [ "$(jq -r .isDraft <<<"$out")" = true ] || { echo "v$VERSION is already published, so it's left alone"; exit 1; }
+            notes=$(jq -r .body <<<"$out")
+            gh release delete "v$VERSION" --yes
+          elif ! grep -q "release not found" <<<"$out"; then
+            echo "Couldn't check v$VERSION, so nothing was changed: $out"; exit 1
           fi
-          notes=$(gh release view "v$VERSION" --json body --jq .body 2>/dev/null || true)
-          gh release delete "v$VERSION" --yes 2>/dev/null || true
           gh release create "v$VERSION" dist/* --draft --target "$GITHUB_SHA" --title "v$VERSION" --notes "${notes:-Release notes go here.}"
